@@ -1,6 +1,6 @@
-####################################
+#==================================#
 #  Helper functions for PTD in MS  #
-####################################
+#==================================#
 
 get_scan_counts_in_window <- function(data, target_year, window_in_year = 2) {
   half_window <- window_in_year / 2
@@ -103,8 +103,9 @@ GetDataSets <- function(obs_data, pred_data, responses_y, covariates_x, id_col =
     )
   
   # Complete cases
-  obs_data_c      <- obs_data %>%  filter(set_type == "complete")
-  pred_data_c <- pred_data %>% semi_join(obs_data_c, by = id_col)
+  obs_data_c      <- obs_data %>%  filter(set_type == "complete") %>% arrange(.data[[id_col]])
+  pred_data_c <- pred_data %>% semi_join(obs_data_c, by = id_col) %>% arrange(.data[[id_col]])
+  stopifnot(identical(obs_data_c[[id_col]], pred_data_c[[id_col]]))
   message("Number of complete cases:", nrow(obs_data_c), ", nrow(pred_data_c):", nrow(pred_data_c))
   
   # Incomplete cases, both predicted
@@ -116,12 +117,14 @@ GetDataSets <- function(obs_data, pred_data, responses_y, covariates_x, id_col =
               pred_data_c    = pred_data_c,
               pred_data_m    = pred_data_m))
 }
-GetPointEstAndBootCI_2phase <- function(obs_data_c, pred_data_c, pred_data_m,
-                                        regFormula, B, alpha, tuning_scheme, eps){
+GetPointEstAndBootCI_2phase_withNaive <- function(obs_data_c, pred_data_c, pred_data_m,
+                                                  regFormula, B, alpha, tuning_scheme, eps){
+
   B1 <- floor(B / 2)
   B2 <- B - B1
-  PointEstAndBootEst <- GetPointAndBootComponents(obs_data_c, pred_data_c, pred_data_m,
-                                                  regFormula, B)
+  PointEstAndBootEst <- GetPointAndBootComponents_withNaive(obs_data_c, pred_data_c, pred_data_m,
+                                                            regFormula, B)
+  
   theta.hat_c <- PointEstAndBootEst$theta.hat_c
   gamma.hat_c <- PointEstAndBootEst$gamma.hat_c
   gamma.hat_m <- PointEstAndBootEst$gamma.hat_m
@@ -147,16 +150,28 @@ GetPointEstAndBootCI_2phase <- function(obs_data_c, pred_data_c, pred_data_m,
   colnames(CI.TPTD) <- c("CI_lower_TPTD", "CI_upper_TPTD")
   
   # Classical estimate
-  classical_fit <-  lm(formula = as.formula(regFormula),
-                       data = obs_data_c) # not using weight
-  point_classical <- coef(classical_fit)
-  theta_c_unweighted.Boot <- PointEstAndBootEst$theta_c_unweighted.Boot
+  # classical_fit <-  lm(formula = as.formula(regFormula),
+  #                      data = obs_data_c) # not using weight
+  # point_classical <- coef(classical_fit)
+  # theta_c_unweighted.Boot <- PointEstAndBootEst$theta_c_unweighted.Boot
+  # 
+  # CI_classical <- t(apply(theta_c_unweighted.Boot, 2, function(x)
+  #   quantile(x, probs = c(alpha/2, 1 - alpha/2))
+  # ))
+  # colnames(CI_classical) <- c("CI_lower_classical", "CI_upper_classical")
   
-  CI_classical <- t(apply(theta_c_unweighted.Boot, 2, function(x)
+  point_classical <- as.numeric(theta.hat_c)
+  CI_classical <- t(apply(theta_c.Boot[(B1+1):B, ], 2, function(x)
     quantile(x, probs = c(alpha/2, 1 - alpha/2))
   ))
-  
   colnames(CI_classical) <- c("CI_lower_classical", "CI_upper_classical")
+  
+  # Naive estimate
+  point_naive <- PointEstAndBootEst$gamma.hat_naive
+  CI_naive <- t(apply(PointEstAndBootEst$gamma_naive.Boot, 2, function(x) 
+    quantile(x, probs = c(alpha/2, 1 - alpha/2))
+  ))
+  colnames(CI_naive) <- c("CI_lower_naive", "CI_upper_naive")
   
   summary_df <- data.frame(
     coef_name        = names(theta.hat_c),
@@ -165,7 +180,10 @@ GetPointEstAndBootCI_2phase <- function(obs_data_c, pred_data_c, pred_data_m,
     CI_upper_classical = CI_classical[, "CI_upper_classical"],
     point_TPTD       = as.numeric(thetaTPTD),
     CI_lower_TPTD    = CI.TPTD[, "CI_lower_TPTD"],
-    CI_upper_TPTD    = CI.TPTD[, "CI_upper_TPTD"]
+    CI_upper_TPTD    = CI.TPTD[, "CI_upper_TPTD"],
+    point_naive        = as.numeric(point_naive),
+    CI_lower_naive     = CI_naive[, "CI_lower_naive"],
+    CI_upper_naive     = CI_naive[, "CI_upper_naive"]
   )
   return(list(
     summary = summary_df,
@@ -174,17 +192,22 @@ GetPointEstAndBootCI_2phase <- function(obs_data_c, pred_data_c, pred_data_m,
     OmegaHat = OmegaHat
   ))
 }
-GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
-                                      regFormula, B) {
+
+GetPointAndBootComponents_withNaive <- function(obs_data_c, pred_data_c, pred_data_m,
+                                                regFormula, B) {
   verbose = TRUE
-  # Components of point estimate 
+  # Data for Naive estimator
+  pred_data_all <- rbind(pred_data_c, pred_data_m)
+  
+  
+  #---- Components of point estimate ----
   theta.hat_c <- GetEstCoeff(data = obs_data_c, regFormula = regFormula)
   gamma.hat_c <- GetEstCoeff(data = pred_data_c, regFormula = regFormula)
   gamma.hat_m <- GetEstCoeff(data = pred_data_m, regFormula = regFormula)
+  gamma.hat_naive <- GetEstCoeff(data = pred_data_all, regFormula = regFormula, use_weights = FALSE)
   
-  # Components of Bootstrapped point estimate 
-  # Half used for Tuning matrix OmegaHat, half used for bootstraped point estimates
-  
+  #---- Components of Bootstrapped point estimate ----
+  # Define storing array for classical theta_c, debias gamma_c, naive gamma_m
   n <- nrow(obs_data_c)       # Size of complete data
   N <- n + nrow(pred_data_m)  # Size of Total = complete + incomplete data
   
@@ -192,6 +215,7 @@ GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
   gamma_c.Boot <- matrix(data = NA, nrow = B, ncol = length(gamma.hat_c))
   gamma_m.Boot <- matrix(data = NA, nrow = B, ncol = length(gamma.hat_m))
   theta_c_unweighted.Boot <- matrix(NA, B, length(theta.hat_c))
+  gamma_naive.Boot <- matrix(data = NA, nrow = B, ncol = length(gamma.hat_naive)) # Naive bootstrap
   
   # Helper function to check if all levels of factor variables are bootstrapped
   has_incomplete_factor_levels <- function(df_boot, df_full, factor_vars) {
@@ -212,11 +236,12 @@ GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
     message("Checking factor-level completeness for variables: ", paste(factor_vars, collapse = ", "))
   }
   
+  
   n_redo <- 0
   max_redo <- 5000
   i <- 1
   
-  # Bootstrap loop
+  #---- Bootstrap loop ----
   while (i <= B) {
     idxBoot <- sample(1:N, size = N, replace = TRUE)
     idxBoot_c <- idxBoot[idxBoot <= n]
@@ -225,6 +250,7 @@ GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
     obs_c.d.Boot  <- obs_data_c[idxBoot_c, ]
     pred_c.d.Boot <- pred_data_c[idxBoot_c, ]
     pred_m.d.Boot <- pred_data_m[idxBoot_m, ]
+    pred_all.d.Boot <- rbind(pred_c.d.Boot, pred_m.d.Boot) # Naive Bootstrap sample
     
     # Skip if any factor loses a level
     if (length(factor_vars) > 0) {
@@ -245,14 +271,13 @@ GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
         next
       }
     }
-    
-    # Try estimating
     res_try <- try({
       theta_c.Boot[i, ] <- GetEstCoeff(data = obs_c.d.Boot, regFormula = regFormula)
       gamma_c.Boot[i, ] <- GetEstCoeff(data = pred_c.d.Boot, regFormula = regFormula)
       gamma_m.Boot[i, ] <- GetEstCoeff(data = pred_m.d.Boot, regFormula = regFormula)
       
-      theta_c_unweighted.Boot[i, ] <- GetEstCoeff(obs_c.d.Boot, regFormula, use_weights = FALSE)
+      theta_c_unweighted.Boot[i, ]  <- GetEstCoeff(obs_c.d.Boot, regFormula, use_weights = FALSE)
+      gamma_naive.Boot[i, ]         <- GetEstCoeff(pred_all.d.Boot, regFormula, use_weights = FALSE) # naive Bootstrap estimate 
     }, silent = TRUE)
     
     if (inherits(res_try, "try-error") || any(is.na(c(theta_c.Boot[i, ], gamma_c.Boot[i, ], gamma_m.Boot[i, ])))) {
@@ -269,13 +294,16 @@ GetPointAndBootComponents <- function(obs_data_c, pred_data_c, pred_data_m,
   return(list(theta.hat_c = theta.hat_c,
               gamma.hat_c = gamma.hat_c,
               gamma.hat_m = gamma.hat_m,
+              gamma.hat_naive = gamma.hat_naive,
               theta_c.Boot = theta_c.Boot,
               gamma_c.Boot = gamma_c.Boot,
               gamma_m.Boot = gamma_m.Boot,
-              theta_c_unweighted.Boot = theta_c_unweighted.Boot))
+              theta_c_unweighted.Boot = theta_c_unweighted.Boot,
+              gamma_naive.Boot = gamma_naive.Boot)
+  )
 }
 
-GetTuningMatrixOmegaHat <- function(theta_c.Boot, gamma_c.Boot, gamma_m.Boot, tuning_scheme, eps = NULL) { # Subroutine 1
+GetTuningMatrixOmegaHat <- function(theta_c.Boot, gamma_c.Boot, gamma_m.Boot, tuning_scheme, eps = NULL) {
   # Get matrices to calculate OmegaTuned
   Var.gamma.hat_c <- var(gamma_c.Boot)
   Var.gamma.hat_m <- var(gamma_m.Boot)
