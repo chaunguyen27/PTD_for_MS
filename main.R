@@ -2,157 +2,279 @@
 #  Result code  #
 #################
 
-rm(list=ls())
-# Libraries
-library(lme4)
-library(dplyr)
-library(lubridate)
-library(readr)
-library(readxl)
-library(tidyr)
-library(lmerTest)
-library(ggplot2)
-library(purrr)
+# =============================================================================
+# Prediction-Powered / Tuned Two-Phase Debiased (TPTD) Inference Pipeline
+# =============================================================================
 
-# Load data ----
-your_folder <- [[YOUR FOLDER HERE]]
-data_OCT <- read.csv(file.path(your_folder,"synthetic_OCT_data.csv"))
-data_MRI <- read.csv(file.path(your_folder,"synthetic_MRI_data.csv"))
+# ---- 1. Packages & Helper Functions -----------------------------------------
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(readr)
+  library(ggplot2)
+  library(lme4)
+  library(splines)
+})
 
-## HC and MS 
-data.OCT.HC <- data_OCT %>% filter(dx == "HC")
-data.OCT.MS <- data_OCT %>% filter(dx == "MS")
+# ---- 2. Configuration -------------------------------------------------------
+data_dir       <- "."                 # Directory containing the CSV datasets
+helper_path    <- "helper_functions.R" # Path to helper_function.R
+output_dir     <- "output"            # Directory for saved tables and figures
 
-data.MRI.HC <- data_MRI %>% filter(dx == "HC")
-data.MRI.MS <- data_MRI %>% filter(dx == "MS")
+MRI_outcomes   <- c(
+  "caudate", "cortical_GM", "cerebellum_WM",
+  "thalamus", "NAWM", "brain_stem", "icv"
+)
+OCT_outcomes   <- c("GCL.IPL.macula")
 
-## Subject info
+target_years   <- c(5, 10, 15, 20)
+window_in_year <- 2                   # Observed window: [s - 1, s + 1]
+B              <- 2000                # Total bootstrap replicates (split 50/50)
+alpha          <- 0.05                # Significance level for (1 - alpha) CIs
+HC_adjust      <- TRUE                # Subtract healthy-control normative trend
+tuning_scheme  <- "Optimal"           # "Optimal", "Diagonal", "None"
+use_ipw        <- FALSE               # Inverse probability weighting for sampling
+seed           <- 7                   # Reproducibility seed
 
-data.Info <- bind_rows(
-  data_OCT %>% select(id, gender, dx, type, est_age_onset),
-  data_MRI %>% select(id, gender, dx, type, est_age_onset)
-) %>%
-  distinct(id, .keep_all = TRUE)
-
-# Load helper functions ----
-source(file.path(your_folder,"helper_function.R"))
-
-# Identify complete & incomplete case for each time mark s after onset ----
-years <- c(5, 10, 15, 20); year_labels <- paste0(years, "y")
-scan_counts_MRI_list <- map(set_names(years, year_labels), ~ 
-                              get_scan_counts_in_window(data.MRI.MS,
-                                                        target_year = .x,
-                                                        window_in_year = 2)
+outcome_labels <- c(
+  caudate        = "Caudate",
+  cortical_GM    = "Cortical\ngray matter",
+  cerebellum_WM  = "Cerebellar\nwhite matter",
+  thalamus       = "Thalamus",
+  NAWM           = "Normal-appearing\nwhite matter",
+  brain_stem     = "Brain stem",
+  icv            = "Intracranial volume (ICV)",
+  GCL.IPL.macula = "Macular GCL-IPL"
 )
 
-scan_counts_OCT_list <- map(set_names(years, year_labels), ~ 
-                              get_scan_counts_in_window(data.OCT.MS,
-                                                        target_year = .x,
-                                                        window_in_year = 2))
-out_list <- map(year_labels, function(lbl) {
-  combine_scan_counts(
-    scan_counts_MRI_list[[lbl]], 
-    scan_counts_OCT_list[[lbl]],
-    year_label = lbl
-  )
-}) |> set_names(year_labels)
-
-map(out_list, ~ .x$tab_complete)
-
-#---- Prediction alogrithm for OCT - MRI analysis (a separate module from PTD) ----
-# (can be replaced by any other prediction algorithm)
-
-fit_lmer_models <-function(data, outcomes, fixed_effects = c("est_t_sick", "est_age_onset", "gender")) {
-  # outcomes: str, eg. c("caudate", "thalamus", "cortical_GM")
-  models <-map(outcomes, function(outcome) {
-    formula_str <- paste(outcome , "~", paste(fixed_effects, collapse = "+"), "+ (1 + est_t_sick | id)")
-    model <-lmer(as.formula(formula_str), data = data, control = lmerControl(optimizer = "bobyqa"))
-    return(model)
-  })
-  names(models) <- outcomes
-  return(models)
+if (!file.exists(helper_path)) {
+  stop("Helper file not found at: ", helper_path)
 }
-fit_HC_models <- function(data, outcomes){
-  # outcomes: str, eg. c("caudate", "thalamus", "cortical_GM")
-  models <- map(outcomes, function(outcome) {
-    formula_str <- paste(outcome, "~ age + gender + (1|id)")
-    model <- lmer(as.formula(formula_str), data = data, control = lmerControl(optimizer = "bobyqa"))
-    return(model)
+source(helper_path)
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ---- 3. Load & Prepare Synthetic Data ---------------------------------------
+load_synthetic_data <- function(data_dir) {
+  mri_path <- file.path(data_dir, "synthetic_MRI_data.csv")
+  oct_path <- file.path(data_dir, "synthetic_OCT_data.csv")
+  
+  if (!file.exists(mri_path) || !file.exists(oct_path)) {
+    stop("Expected synthetic_MRI_data.csv and synthetic_OCT_data.csv in: ", data_dir)
+  }
+  
+  raw_mri <- read_csv(mri_path, show_col_types = FALSE) %>%
+    mutate(
+      id     = as.character(id),
+      dx     = as.factor(dx),
+      type   = as.factor(type),
+      gender = factor(gender, levels = c("Female", "Male")),
+      icv    = icv / 1e6
+    )
+  
+  raw_oct <- read_csv(oct_path, show_col_types = FALSE) %>%
+    mutate(
+      id     = as.character(id),
+      dx     = as.factor(dx),
+      type   = as.factor(type),
+      gender = factor(gender, levels = c("Female", "Male"))
+    )
+  
+  data.MRI.MS <- raw_mri %>% filter(dx == "MS") %>% droplevels()
+  data.MRI.HC <- raw_mri %>% filter(dx == "HC") %>% droplevels()
+  data.OCT.MS <- raw_oct %>% filter(dx == "MS") %>% droplevels()
+  data.OCT.HC <- raw_oct %>% filter(dx == "HC") %>% droplevels()
+  
+  # Subject-level MS demographics used across prediction and observed datasets
+  data.Info <- bind_rows(
+    data.MRI.MS %>% select(id, dx, type, gender, est_age_onset),
+    data.OCT.MS %>% select(id, dx, type, gender, est_age_onset)
+  ) %>%
+    distinct(id, .keep_all = TRUE) %>%
+    droplevels()
+  
+  list(
+    data.MRI.MS = data.MRI.MS,
+    data.MRI.HC = data.MRI.HC,
+    data.OCT.MS = data.OCT.MS,
+    data.OCT.HC = data.OCT.HC,
+    data.Info   = data.Info
+  )
+}
+
+# ---- 4. Mixed-Effects Modeling & Prediction Helpers -------------------------
+
+#' Fit Healthy Control (HC) linear mixed-effects models for normative adjustment
+
+#' Fit Healthy Control (HC) linear mixed-effects models for normative adjustment
+fit_HC_models <- function(data, outcomes, include_icv = FALSE,
+                          control = lmerControl(optimizer = "bobyqa")) {
+  models <- lapply(outcomes, function(outcome) {
+    rhs <- if (include_icv && outcome != "icv") {
+      "age + gender + icv + (1 | id)"
+    } else {
+      "age + gender + (1 | id)"
+    }
+    fml <- as.formula(paste(outcome, "~", rhs))
+    lmer(fml, data = data, REML = TRUE, control = control)
   })
   names(models) <- paste0(outcomes, "_HC")
-  return(models)
-}
-get_prediction_ME <- function(model_MS, model_HC, data_MS, target_time, outcome_name, HC_adjust = TRUE) {
-  newdata <- data_MS %>% 
-    dplyr::distinct(id, est_age_onset, gender) %>%  # keep 1 row per patient
-    dplyr::mutate(est_t_sick = target_time,
-                  age = est_age_onset + target_time
-    )
-  newdata[[paste0(outcome_name,"_pred_MS")]] <- predict(model_MS, newdata, re.form = NULL)
-  if (HC_adjust == TRUE) {
-    newdata[[paste0(outcome_name,"_pred_HC")]] <- predict(model_HC, newdata, re.form = NA)}
-  else{
-    newdata[[paste0(outcome_name,"_pred_HC")]] <- 0
-  }
-  newdata[[paste0(outcome_name,"_pred_HC_adj")]] <- 
-    newdata[[paste0(outcome_name,"_pred_MS")]] - 
-    newdata[[paste0(outcome_name,"_pred_HC")]]
-  newdata %>% select(id, dplyr::starts_with(outcome_name))
+  models
 }
 
-get_prediction_ME_multiple_outcomes <- function(models_MS, models_HC, data_MS, target_time, HC_adjust = TRUE) {
-  base_df <- data_MS %>%
-    dplyr::distinct(id, est_age_onset, gender) %>%
-    dplyr::mutate(est_t_sick = target_time)
-  
-  pred_list <-imap(models_MS, function(model_MS, outcome_name){
-    model_HC <- models_HC[[paste0(outcome_name, "_HC")]]
-    get_prediction_ME(
-      model_MS = model_MS, 
-      model_HC = model_HC, 
-      data_MS = data_MS, 
-      target_time = target_time, 
-      outcome_name =outcome_name,
-      HC_adjust = HC_adjust
-    )
+#' Fit longitudinal MS mixed-effects models using out-of-window scans
+fit_MS_models <- function(data, outcomes,
+                          fixed_effects = c("est_t_sick", "est_age_onset", "gender")) {
+  outcomes_fit <- setdiff(outcomes, "icv")
+  fe_str <- paste(fixed_effects, collapse = " + ")
+  models <- lapply(outcomes_fit, function(outcome) {
+    fml <- as.formula(paste(outcome, "~", fe_str, "+ (1 + est_t_sick | id)"))
+    lmer(fml, data = data, REML = TRUE, control = lmerControl(optimizer = "bobyqa"))
   })
-  pred_df <- reduce(pred_list, full_join, by = "id") %>% 
-    left_join(base_df, by = "id") %>% 
-    dplyr::select(id, est_age_onset, est_t_sick, everything())
+  names(models) <- outcomes_fit
+  models
 }
 
-# Full pipeline ----
-run_full_PTD_pipeline <- function(
-    data.MRI.MS, data.MRI.HC, data.OCT.MS, data.OCT.HC, data.Info,
-    combined_id_data,
-    MRI_outcomes, OCT_outcomes,
-    target_year = 5, window_in_year = 2,
-    B = 1000, alpha = 0.05, HC_adjust = TRUE,
-    tuning_scheme = "Diagonal", seed = NULL, ipw = TRUE) {
+predict_MS_models <- function(models_MS,
+                              data_MS,
+                              outcomes,
+                              target_year,
+                              models_HC = NULL,
+                              HC_adjust = TRUE) {
+  outcomes_fit <- setdiff(outcomes, "icv")
   
-  library(dplyr)
-  library(purrr)
-  library(tidyr)
-  library(ggplot2)
-  library(tictoc)
+  predict_df <- data_MS %>%
+    dplyr::distinct(id, est_age_onset, gender) %>%
+    dplyr::mutate(
+      est_t_sick = target_year,
+      age        = est_age_onset + target_year
+    )
   
+  stopifnot(!any(duplicated(predict_df$id)))
+  
+  # Compute outside-window patient mean ICV (used for HC covariate and/or output)
+  has_icv <- "icv" %in% names(data_MS)
+  if (has_icv) {
+    icv_mean <- data_MS %>%
+      dplyr::group_by(id) %>%
+      dplyr::summarise(icv = mean(icv, na.rm = TRUE), .groups = "drop")
+    predict_df <- dplyr::left_join(predict_df, icv_mean, by = "id")
+  }
+  
+  for (outcome in outcomes_fit) {
+    pred_ms <- as.numeric(
+      predict(models_MS[[outcome]], newdata = predict_df, re.form = NULL)
+    )
+    
+    hc_key <- paste0(outcome, "_HC")
+    if (HC_adjust && !is.null(models_HC) && !is.null(models_HC[[hc_key]])) {
+      pred_hc <- as.numeric(
+        predict(models_HC[[hc_key]], newdata = predict_df, re.form = NA)
+      )
+    } else {
+      pred_hc <- 0
+    }
+    
+    predict_df[[paste0(outcome, "_pred_MS")]] <- pred_ms
+    predict_df[[paste0(outcome, "_pred_HC")]] <- pred_hc
+    predict_df[[outcome]] <- pred_ms - pred_hc
+  }
+  
+  # Match old pipeline: only retain raw icv column if "icv" was requested in outcomes
+  if (has_icv && !("icv" %in% outcomes)) {
+    predict_df <- dplyr::select(predict_df, -icv)
+  }
+  
+  predict_df %>%
+    dplyr::select(id, est_age_onset, est_t_sick, dplyr::everything(), -age)
+}
+
+#' Compute prediction error metrics and diagnostic histograms for in-window scans
+plot_prediction_errors <- function(pred_df, obs_df, outcomes, target_year = NULL, n_bins = 10) {
+  obs_closest <- if (!is.null(target_year)) {
+    obs_df %>%
+      group_by(id) %>%
+      slice_min(abs(est_t_sick - target_year), with_ties = FALSE) %>%
+      ungroup()
+  } else {
+    obs_df
+  }
+  
+  metrics_list <- list()
+  plots_list   <- list()
+  
+  for (outcome in outcomes) {
+    pred_col <- paste0(outcome, "_pred_MS")
+    joined <- obs_closest %>%
+      select(id, obs = all_of(outcome)) %>%
+      inner_join(
+        pred_df %>% select(id, pred = all_of(pred_col)),
+        by = "id"
+      ) %>%
+      filter(!is.na(obs), !is.na(pred)) %>%
+      mutate(error = pred - obs)
+    
+    metrics_list[[outcome]] <- tibble(
+      outcome = outcome,
+      n       = nrow(joined),
+      bias    = mean(joined$error),
+      mae     = mean(abs(joined$error)),
+      rmse    = sqrt(mean(joined$error^2)),
+      cor     = suppressWarnings(cor(joined$obs, joined$pred))
+    )
+    
+    plots_list[[outcome]] <- ggplot(joined, aes(x = error)) +
+      geom_histogram(bins = n_bins, fill = "#65A0FF", color = "white", alpha = 0.85) +
+      geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+      theme_minimal() +
+      labs(
+        title = paste("Prediction Error (Pred - Obs):", outcome),
+        x     = "Prediction error",
+        y     = "Count"
+      )
+  }
+  
+  list(
+    metrics = bind_rows(metrics_list),
+    plots   = plots_list
+  )
+}
+
+# ---- 5. Primary PTD Pipeline (Mixed-Effects Predictions) --------------------
+run_full_PTD_pipeline <- function(data.MRI.MS,
+                                  data.MRI.HC,
+                                  data.OCT.MS,
+                                  data.OCT.HC,
+                                  data.Info,
+                                  combined_id_data,
+                                  MRI_outcomes,
+                                  OCT_outcomes,
+                                  target_year = 5,
+                                  window_in_year = 2,
+                                  B = 2000,
+                                  alpha = 0.05,
+                                  HC_adjust = TRUE,
+                                  tuning_scheme = "Optimal",
+                                  seed = NULL,
+                                  ipw = TRUE) {
   if (!is.null(seed)) {
     message(">>> Setting seed to ", seed)
     set.seed(seed)
-  } else {
-    message(">>> No seed set (random behavior)")
   }
   
-  message(">>> Filter common id (OCT, MRI) for target year = ", target_year)
+  message("\n============================================================")
+  message(">>> Running PTD pipeline for target_year = ", target_year)
+  message("============================================================")
   
-  data.MRI.MS <- data.MRI.MS %>% 
-    filter(id %in% combined_id_data$id) 
-  data.OCT.MS <- data.OCT.MS %>% 
-    filter(id %in% combined_id_data$id)
+  # Filter to subjects present in both MRI and OCT cohorts with out-of-window scans
+  data.MRI.MS <- data.MRI.MS %>% filter(id %in% combined_id_data$id) %>% droplevels()
+  data.OCT.MS <- data.OCT.MS %>% filter(id %in% combined_id_data$id) %>% droplevels()
   
-  message(">>> Splitting data for target year = ", target_year)
+  message("MS subjects with MRI: ", n_distinct(data.MRI.MS$id))
+  message("MS subjects with OCT: ", n_distinct(data.OCT.MS$id))
   
-  # --- Split MRI & OCT by window ---
+  # Split longitudinal records into within-window and outside-window subsets
   split_MRI <- split_by_window(data.MRI.MS, target_year, window_in_year)
   split_OCT <- split_by_window(data.OCT.MS, target_year, window_in_year)
   
@@ -160,40 +282,57 @@ run_full_PTD_pipeline <- function(
   data.MRI.o <- split_MRI$outside
   data.OCT.w <- split_OCT$within
   data.OCT.o <- split_OCT$outside
-
-  # --- Fit models for MS and HC ---
-  message(">>> Fitting lmer models for MRI and OCT ...")
-  models_MRI_MS <- fit_lmer_models(data = data.MRI.o, outcomes = MRI_outcomes)
-  models_MRI_HC <- fit_HC_models(data = data.MRI.HC, outcomes = MRI_outcomes)
   
-  models_OCT_MS <- fit_lmer_models(data = data.OCT.o, outcomes = OCT_outcomes)
-  models_OCT_HC <- fit_HC_models(data = data.OCT.HC, outcomes = OCT_outcomes)
+  message("Within-window subjects — MRI: ", n_distinct(data.MRI.w$id),
+          " | OCT: ", n_distinct(data.OCT.w$id))
+  message("Out-of-window scans    — MRI: ", nrow(data.MRI.o),
+          " | OCT: ", nrow(data.OCT.o))
   
-  # --- Predictions (MS, HC, adjusted) ---
-  message(">>> Predicting MRI and OCT outcomes ...")
-  predict.MRI <- get_prediction_ME_multiple_outcomes(
-    models_MS = models_MRI_MS,
-    models_HC = models_MRI_HC,
-    data_MS = data.MRI.o,
-    target_time = target_year,
-    HC_adjust = HC_adjust
-  ) 
+  # Fit Healthy Control normative models (ICV is used as a covariate, not adjusted)
+  MRI_outcomes.no.icv <- setdiff(MRI_outcomes, "icv")
+  models_MRI_HC <- NULL
+  models_OCT_HC <- NULL
   
-  predict.MRI <- predict.MRI %>% 
-    rename_with(~ MRI_outcomes, ends_with("_pred_HC_adj"))
+  if (HC_adjust) {
+    message(">>> Fitting HC mixed-effects models ...")
+    models_MRI_HC <- fit_HC_models(
+      data        = data.MRI.HC,
+      outcomes    = MRI_outcomes.no.icv,
+      include_icv = TRUE
+    )
+    models_OCT_HC <- fit_HC_models(
+      data        = data.OCT.HC,
+      outcomes    = OCT_outcomes,
+      include_icv = FALSE
+    )
+  }
   
-  predict.OCT <- get_prediction_ME_multiple_outcomes(
-    models_MS = models_OCT_MS,
-    models_HC = models_OCT_HC,
-    data_MS = data.OCT.o,
-    target_time = target_year,
-    HC_adjust = HC_adjust
-  ) %>% 
-    rename_with(~ OCT_outcomes, ends_with("_pred_HC_adj"))
+  # Fit MS mixed-effects models on out-of-window scans and predict at target_year
+  message(">>> Fitting MS mixed-effects models and generating predictions ...")
+  models_MRI_MS <- fit_MS_models(data = data.MRI.o, outcomes = MRI_outcomes)
+  models_OCT_MS <- fit_MS_models(data = data.OCT.o, outcomes = OCT_outcomes)
   
-  # --- Observed data ---
-  message(">>> Creating observed data ...")
-  obs_data <- data.MRI.w %>%
+  predict.MRI <- predict_MS_models(
+    models_MS   = models_MRI_MS,
+    data_MS     = data.MRI.o,
+    outcomes    = MRI_outcomes,
+    target_year = target_year,
+    models_HC   = models_MRI_HC,
+    HC_adjust   = HC_adjust
+  )
+  
+  predict.OCT <- predict_MS_models(
+    models_MS   = models_OCT_MS,
+    data_MS     = data.OCT.o,
+    outcomes    = OCT_outcomes,
+    target_year = target_year,
+    models_HC   = models_OCT_HC,
+    HC_adjust   = HC_adjust
+  )
+  
+  # Build observed dataset (closest scan to target_year in both modalities)
+  message(">>> Building observed and predicted analysis datasets ...")
+  obs_mri <- data.MRI.w %>%
     group_by(id) %>%
     slice_min(abs(est_t_sick - target_year), with_ties = FALSE) %>%
     ungroup() %>%
@@ -204,255 +343,310 @@ run_full_PTD_pipeline <- function(
     slice_min(abs(est_t_sick - target_year), with_ties = FALSE) %>%
     ungroup() %>%
     select(id, all_of(OCT_outcomes)) %>%
-    full_join(obs_data, by = "id") %>%
+    inner_join(obs_mri, by = "id") %>%
     left_join(data.Info, by = "id") %>%
     mutate(
-      gender = as.factor(gender),
-      type   = as.factor(type),
-      dx     = as.factor(dx)
-    ) %>%
-    mutate(est_t_sick = target_year,
-           age = est_age_onset + target_year) 
+      gender = factor(gender, levels = levels(data.Info$gender)),
+      type   = factor(type,   levels = levels(data.Info$type)),
+      dx     = factor(dx,     levels = levels(data.Info$dx)),
+      est_t_sick = target_year,
+      age        = est_age_onset + target_year
+    )
   
   if (HC_adjust) {
-    message(">>> Adjusting observed data for HC ...")
+    message(">>> Applying HC adjustment to observed data ...")
     obs_data <- adjust_observed_data_for_HC(
-      data_obs = obs_data,
+      data_obs       = obs_data,
       models_HC_list = list(models_MRI_HC, models_OCT_HC),
-      outcome_names = c(MRI_outcomes, OCT_outcomes),
-      HC_adjust = HC_adjust
+      outcome_names  = c(MRI_outcomes.no.icv, OCT_outcomes),
+      HC_adjust      = HC_adjust
     )
   }
   
-  # --- Predicted data ---
-  message(">>> Creating predicted data ...")
   pred_data <- predict.MRI %>%
     full_join(predict.OCT, by = "id") %>%
     select(id, all_of(MRI_outcomes), all_of(OCT_outcomes)) %>%
     left_join(data.Info, by = "id") %>%
     mutate(
-      gender = as.factor(gender),
-      type   = as.factor(type),
-      dx     = as.factor(dx)
+      gender = factor(gender, levels = levels(data.Info$gender)),
+      type   = factor(type,   levels = levels(data.Info$type)),
+      dx     = factor(dx,     levels = levels(data.Info$dx))
     )
   
-  if (ipw != FALSE){
-    # --- Propensity Score & IPW Calculation (Nonuniform Sampling Adjustment) ---
-    message(">>> Calculating IPW for nonuniform sampling adjustment ...")
+  # Optional inverse probability weighting (IPW) for nonuniform sampling
+  if (isTRUE(ipw)) {
+    message(">>> Estimating IPW weights for nonuniform sampling ...")
+    complete_ids <- obs_data %>%
+      filter(!if_any(all_of(c(OCT_outcomes, MRI_outcomes)), is.na)) %>%
+      pull(id) %>%
+      unique()
     
-    complete_ids <- unique(obs_data$id)
     pred_data <- pred_data %>%
-      mutate(I_complete = if_else(id %in% complete_ids, 1, 0))
+      mutate(I_complete = if_else(id %in% complete_ids, 1L, 0L))
     
-    # Estimate pi(X): Probability of a patient being completely observed at year s
-    # Using baseline covariates
-    prop_model <- glm(I_complete ~ gender + type + est_age_onset,
-                      family = binomial(link = "logit"),
-                      data = pred_data)
-    
-    pred_data$pi_hat <- predict(prop_model, type = "response")
+    prop_model <- glm(
+      I_complete ~ gender + type + est_age_onset,
+      family = binomial(link = "logit"),
+      data   = pred_data
+    )
     
     pred_data <- pred_data %>%
       mutate(
-        pi_hat = pmax(pmin(pi_hat, 0.95), 0.05), # Trimming extreme probs
-        ipw = if_else(I_complete == 1, 1 / pi_hat, 1 / (1 - pi_hat))
+        pi_hat = predict(prop_model, type = "response"),
+        pi_hat = pmax(pmin(pi_hat, 0.95), 0.05),
+        ipw    = if_else(I_complete == 1L, 1 / pi_hat, 1 / (1 - pi_hat))
       )
     
     obs_data <- obs_data %>%
       left_join(pred_data %>% select(id, pi_hat, ipw), by = "id")
   }
   
-  
-  # --- Prepare datasets for PTD ---
-  message(">>> Preparing datasets for PTD analysis ...")
   datasets <- GetDataSets(
-    obs_data = obs_data,
-    pred_data = pred_data,
-    responses_y = OCT_outcomes,
+    obs_data     = obs_data,
+    pred_data    = pred_data,
+    responses_y  = OCT_outcomes,
     covariates_x = MRI_outcomes
   )
   
-  obs_data_c <- datasets$obs_data_c
-  pred_data_c <- datasets$pred_data_c
-  pred_data_m <- datasets$pred_data_m
-  
-  # --- Run PTD estimation ---
-  message(">>> Running PTD analysis with bootstrap ...")
+  # Run 2-phase bootstrap TPTD estimation across all OCT x MRI pairs
+  message(">>> Running TPTD estimation (B = ", B, ", tuning = ", tuning_scheme, ") ...")
+  t_start <- Sys.time()
   PTD_results_list <- list()
-  tic()
+  
   for (oct_var in OCT_outcomes) {
-    for (mri_var in setdiff(MRI_outcomes, "icv")) {
-      regFormula <- paste0(oct_var, " ~ ", mri_var, "+ icv + est_age_onset + gender")
-
-      cat("\nRunning model:", regFormula, "\n")
-      tuning_scheme_model <- tuning_scheme
-      eps <- NULL
-
-      cat("Tuning scheme: ", tuning_scheme_model,"\n")
-      cat("eps = ", eps, "\n")
-      tunedPTDresult <- GetPointEstAndBootCI_2phase(
-        obs_data_c = obs_data_c,
-        pred_data_c = pred_data_c,
-        pred_data_m = pred_data_m,
-        regFormula = regFormula,
-        B = B,
-        alpha = alpha,
-        tuning_scheme = tuning_scheme_model,
-        eps = eps
+    for (mri_var in MRI_outcomes.no.icv) {
+      regFormula <- paste0(oct_var, " ~ ", mri_var, " + icv + est_age_onset + gender")
+      message("  Model: ", regFormula)
+      
+      res <- GetPointEstAndBootCI_2phase_withNaive(
+        obs_data_c    = datasets$obs_data_c,
+        pred_data_c   = datasets$pred_data_c,
+        pred_data_m   = datasets$pred_data_m,
+        regFormula    = regFormula,
+        B             = B,
+        alpha         = alpha,
+        tuning_scheme = tuning_scheme,
+        eps           = NULL
       )
-      PTD_results_list[[paste(oct_var, mri_var, sep = "_vs_")]] <- list(
-        summary = tunedPTDresult$summary,
-        OmegaHat = tunedPTDresult$OmegaHat
+      
+      model_key <- paste(oct_var, mri_var, sep = "_vs_")
+      PTD_results_list[[model_key]] <- list(
+        formula  = regFormula,
+        summary  = res$summary,
+        OmegaHat = res$OmegaHat
       )
     }
   }
-  toc()
   
-  # --- Generate plots ---
-  message(">>> Generating plots ...")
-  subtitle <- paste("Original PTD - Tuning scheme:", tuning_scheme,"\n", 
-                    target_year,"years after onset - HC-adjusted:",HC_adjust,"\n",
-                    regFormula)
+  elapsed <- round(as.numeric(difftime(Sys.time(), t_start, units = "secs")), 1)
+  message(">>> Completed year ", target_year, " estimation in ", elapsed, " sec.")
+  
+  # Per-model coefficient plots
   plots_list <- list()
-  for(model_name in names(PTD_results_list)) {
-    df_model <- PTD_results_list[[model_name]]$summary
-    df_plot <- df_model %>%
+  for (model_name in names(PTD_results_list)) {
+    model_res <- PTD_results_list[[model_name]]
+    df_plot <- model_res$summary %>%
       pivot_longer(
-        cols = -coef_name,
-        names_to = c("measure", "method"),
-        names_pattern = "(point|CI_lower|CI_upper)_(classical|TPTD)"
+        cols          = -coef_name,
+        names_to      = c("measure", "method"),
+        names_pattern = "(point|CI_lower|CI_upper)_(classical|TPTD|naive)"
       ) %>%
       pivot_wider(names_from = measure, values_from = value)
-    p <- ggplot(df_plot, aes(y = coef_name, x = point, color = method)) +
+    
+    model_subtitle <- paste0(
+      "Tuning: ", tuning_scheme,
+      " | ", target_year, "y after onset | HC-adjusted: ", HC_adjust,
+      "\n", model_res$formula
+    )
+    
+    plots_list[[model_name]] <- ggplot(df_plot, aes(y = coef_name, x = point, color = method)) +
+      geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
       geom_point(position = position_dodge(width = 0.5), size = 3) +
-      geom_errorbarh(aes(xmin = CI_lower, xmax = CI_upper),
-                     height = 0.2,
-                     position = position_dodge(width = 0.5)) +
-      geom_vline(xintercept = 0, linetype = "dashed", color = "black") + # Add vertical dashed line at 0
-      labs(y = "Coefficient", x = "Estimate", color = "Method",
-           title = paste("Classical vs TPTD Estimates:", model_name),
-           subtitle = subtitle) +
-      theme_minimal() +
-      theme(axis.text.y = element_text(hjust = 1))
-    plots_list[[model_name]] <- p
+      geom_errorbarh(
+        aes(xmin = CI_lower, xmax = CI_upper),
+        height   = 0.2,
+        position = position_dodge(width = 0.5)
+      ) +
+      labs(
+        title    = paste("Classical vs. Naive vs. TPTD:", model_name),
+        subtitle = model_subtitle,
+        x        = "Estimate",
+        y        = "Coefficient",
+        color    = "Method"
+      ) +
+      theme_minimal()
   }
   
-  # --- MRI coefficient plots ---
+  # Combined MRI coefficient plots per OCT outcome
   MRI_coeff_plots <- list()
-  for(oct_var in OCT_outcomes){
-    df_all <- map_dfr(setdiff(MRI_outcomes, "icv"), function(mri_var) {
-      model_name <- paste0(oct_var, "_vs_", mri_var)
+  for (oct_var in OCT_outcomes) {
+    df_all <- map_dfr(MRI_outcomes.no.icv, function(mri_var) {
+      model_name <- paste(oct_var, mri_var, sep = "_vs_")
       if (!is.null(PTD_results_list[[model_name]]$summary)) {
         PTD_results_list[[model_name]]$summary %>% mutate(MRI_var = mri_var)
       }
     })
+    
     df_plot <- df_all %>%
-      filter(coef_name %in% setdiff(MRI_outcomes, "icv")) %>%
+      filter(coef_name %in% MRI_outcomes.no.icv) %>%
       pivot_longer(
-        cols = c(point_classical, CI_lower_classical, CI_upper_classical,
-                 point_TPTD, CI_lower_TPTD, CI_upper_TPTD),
-        names_to = c("measure", "method"),
-        names_pattern = "(point|CI_lower|CI_upper)_(classical|TPTD)"
+        cols = c(
+          point_classical, CI_lower_classical, CI_upper_classical,
+          point_TPTD,      CI_lower_TPTD,      CI_upper_TPTD,
+          point_naive,     CI_lower_naive,     CI_upper_naive
+        ),
+        names_to      = c("measure", "method"),
+        names_pattern = "(point|CI_lower|CI_upper)_(classical|TPTD|naive)"
       ) %>%
       pivot_wider(names_from = measure, values_from = value)
     
+    combined_subtitle <- paste0(
+      "Tuning: ", tuning_scheme,
+      " | ", target_year, "y after onset | HC-adjusted: ", HC_adjust,
+      "\n", oct_var, " ~ <MRI_var> + icv + est_age_onset + gender"
+    )
     
-    p <- ggplot(df_plot, aes(y = MRI_var, x = point, color = method)) +
-      geom_point(position = position_dodge(width = 0.5), size = 3) +
-      geom_errorbarh(aes(xmin = CI_lower, xmax = CI_upper),
-                     height = 0.2,
-                     position = position_dodge(width = 0.5)) +
+    MRI_coeff_plots[[oct_var]] <- ggplot(df_plot, aes(y = MRI_var, x = point, color = method)) +
       geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
-      labs(y = "MRI measurement", x = "Coefficient Estimate",
-           color = "Method",
-           title = paste("MRI coefficients in", oct_var, "models"),
-           subtitle = subtitle) +
+      geom_point(position = position_dodge(width = 0.5), size = 3) +
+      geom_errorbarh(
+        aes(xmin = CI_lower, xmax = CI_upper),
+        height   = 0.2,
+        position = position_dodge(width = 0.5)
+      ) +
+      labs(
+        title    = paste("MRI Coefficients in", oct_var, "Models"),
+        subtitle = combined_subtitle,
+        x        = "Coefficient Estimate",
+        y        = "MRI Measurement",
+        color    = "Method"
+      ) +
       theme_minimal()
-    MRI_coeff_plots[[oct_var]] <- p
   }
   
-  # --- Return structured output ---
   list(
-    data.MRI.MS = data.MRI.MS,
-    data.OCT.MS = data.OCT.MS,
-    predict.MRI = predict.MRI,
-    predict.OCT = predict.OCT,
-    target_year = target_year,
-    obs_data = obs_data,
-    pred_data = pred_data,
-    PTD_results = PTD_results_list,
-    plots = plots_list,
+    target_year     = target_year,
+    data.MRI.MS     = data.MRI.MS,
+    data.OCT.MS     = data.OCT.MS,
+    models_MRI_MS   = models_MRI_MS,
+    models_OCT_MS   = models_OCT_MS,
+    predict.MRI     = predict.MRI,
+    predict.OCT     = predict.OCT,
+    obs_data        = obs_data,
+    pred_data       = pred_data,
+    PTD_results     = PTD_results_list,
+    plots           = plots_list,
     MRI_coeff_plots = MRI_coeff_plots
   )
 }
 
-# Run the result ----
-MRI_outcomes <- c("caudate", "cortical_GM", "cerebellum_WM", "thalamus", "NAWM", "brain_stem", "icv")
-OCT_outcomes <- c("GCL.IPL.macula")
-years <- setNames(c(5, 10, 20), paste0(c(5, 10, 20), "y"))
+# ---- 6. Execute Pipeline Across Target Years --------------------------------
+syn_data <- load_synthetic_data(data_dir)
 
-years <- setNames(c(5, 10, 15, 20), paste0(c(5, 10, 15, 20), "y"))
-allyears_results <- lapply(years, function(yr) {
+year_labels <- paste0(target_years, "y")
+years_named <- setNames(target_years, year_labels)
+
+# Compute cohort completeness tables per target year
+scan_counts_MRI_list <- map(
+  years_named,
+  ~ get_scan_counts_in_window(syn_data$data.MRI.MS, target_year = .x, window_in_year = window_in_year)
+)
+scan_counts_OCT_list <- map(
+  years_named,
+  ~ get_scan_counts_in_window(syn_data$data.OCT.MS, target_year = .x, window_in_year = window_in_year)
+)
+
+out_list <- map(year_labels, function(lbl) {
+  combine_scan_counts(
+    scan_counts_MRI = scan_counts_MRI_list[[lbl]],
+    scan_counts_OCT = scan_counts_OCT_list[[lbl]],
+    year_label      = lbl
+  )
+}) %>%
+  set_names(year_labels)
+
+message(">>> Joint completeness tables (MRI vs. OCT within window):")
+print(map(out_list, ~ .x$tab_complete))
+
+# Run primary PTD pipeline across all target years
+allyears_results <- lapply(years_named, function(yr) {
+  lbl <- paste0(yr, "y")
   run_full_PTD_pipeline(
-    data.MRI.MS, data.MRI.HC, data.OCT.MS, data.OCT.HC, data.Info,
-    combined_id_data = out_list[[paste0(yr, "y")]]$scan_counts_combined,
-    MRI_outcomes, OCT_outcomes,
-    target_year = yr,
-    B = 2000,
-    HC_adjust = TRUE,
-    tuning_scheme = "Optimal",
-    seed = 1
+    data.MRI.MS      = syn_data$data.MRI.MS,
+    data.MRI.HC      = syn_data$data.MRI.HC,
+    data.OCT.MS      = syn_data$data.OCT.MS,
+    data.OCT.HC      = syn_data$data.OCT.HC,
+    data.Info        = syn_data$data.Info,
+    combined_id_data = out_list[[lbl]]$scan_counts_combined,
+    MRI_outcomes     = MRI_outcomes,
+    OCT_outcomes     = OCT_outcomes,
+    target_year      = yr,
+    window_in_year   = window_in_year,
+    B                = B,
+    alpha            = alpha,
+    HC_adjust        = HC_adjust,
+    tuning_scheme    = tuning_scheme,
+    seed             = seed,
+    ipw              = use_ipw
   )
 })
 
-# plot the results
-d.all_years.gcipl <- list(
-  "5y"  = allyears_results$`5y`$MRI_coeff_plots$GCL.IPL.macula$data,
-  "10y" = allyears_results$`10y`$MRI_coeff_plots$GCL.IPL.macula$data,
-  "15y" = allyears_results$`15y`$MRI_coeff_plots$GCL.IPL.macula$data,
-  "20y" = allyears_results$`20y`$MRI_coeff_plots$GCL.IPL.macula$data
-) %>%
-  imap_dfr(~ bind_rows(.x) %>% 
-             bind_rows() %>% 
-             mutate(year = .y), .id = NULL) %>%
-  mutate(year = factor(year, levels = c("5y", "10y", "15y","20y")))
+# ---- 7. Aggregate Results & Export Figure / Summary Table -------------------
+d_all_years_gcipl <- imap_dfr(allyears_results, function(res, yr_lbl) {
+  res$MRI_coeff_plots$GCL.IPL.macula$data %>%
+    mutate(year = yr_lbl)
+}) %>%
+  mutate(
+    year   = factor(year, levels = year_labels),
+    method = factor(method, levels = c("classical", "naive", "TPTD"))
+  )
 
-outcome_labels <- c(
-  # --- MRI Outcomes ---
-  "caudate"        = "Caudate",
-  "cortical_GM"    = "Cortical gray matter",
-  "cerebellum_WM"  = "Cerebellar \nwhite matter",
-  "thalamus"       = "Thalamus",
-  "NAWM"           = "Normal-Appearing \nwhite matter",
-  "brain_stem"     = "Brain stem",
-  "icv"            = "Intracranial volume (ICV)",
-  
-  # --- OCT Outcomes ---
-  "GCL.IPL.macula" = "Macular GCL-IPL"
+write_csv(
+  d_all_years_gcipl,
+  file.path(output_dir, "PTD_MRI_GCIPL_summary.csv")
 )
 
-p <- ggplot(d.all_years.gcipl, aes(x = year, y = point, color = method)) +
-  geom_point(position = position_dodge(width = 0.4), size = 3) +
-  geom_errorbar(aes(ymin = CI_lower, ymax = CI_upper),
-                position = position_dodge(width = 0.4), width = 0.2) +
-  
-  facet_wrap(~ MRI_var, scales = "free_y", labeller = as_labeller(outcome_labels)) +
-  
-  scale_color_manual(
-    values = c("TPTD" = "#629244", "classical" = "#65A0FF"),
-    labels = c("TPTD" = "TPTD", "classical" = "Classical")
+p_all_years <- ggplot(d_all_years_gcipl, aes(x = year, y = point, color = method)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_point(position = position_dodge(width = 0.45), size = 3) +
+  geom_errorbar(
+    aes(ymin = CI_lower, ymax = CI_upper),
+    position = position_dodge(width = 0.45),
+    width    = 0.2
   ) +
-  
+  facet_wrap(~ MRI_var, scales = "free_y", labeller = as_labeller(outcome_labels)) +
+  scale_color_manual(
+    values = c(classical = "#65A0FF", naive = "#FF7F7F", TPTD = "#629244"),
+    labels = c(classical = "Classical", naive = "Naive", TPTD = "TPTD")
+  ) +
   theme_bw(base_size = 14) +
   theme(
-    legend.position = "bottom", 
+    legend.position  = "bottom",
     strip.background = element_rect(fill = "#f0f0f0", color = "gray50")
   ) +
   labs(
-    # title = "Coefficient Estimates of MRI Measurements in Macular GCL-IPL Models",
-    x = "Years after onset",
-    y = "Point estimate with 95% CI",
+    x     = "Years after onset",
+    y     = "Point estimate with 95% CI",
     color = "Method"
-  ) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50"); p
+  )
 
+print(p_all_years)
+
+ggsave(
+  filename = file.path(output_dir, "PTD_MRI_GCIPL_all_years.pdf"),
+  plot     = p_all_years,
+  width    = 9,
+  height   = 6,
+  bg       = "white"
+)
+
+ggsave(
+  filename = file.path(output_dir, "PTD_MRI_GCIPL_all_years.png"),
+  plot     = p_all_years,
+  width    = 9,
+  height   = 6,
+  dpi      = 300,
+  bg       = "white"
+)
+
+message(">>> Done. Outputs saved to: ", normalizePath(output_dir, mustWork = FALSE))
